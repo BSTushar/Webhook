@@ -1,331 +1,448 @@
-## Webhook Delivery System
+# Multi-User Webhook Delivery System
 
-A production-grade, multi-user webhook delivery system demonstrating clean architecture, distributed job processing, global rate limiting, and fair scheduling. Everything runs with a single command:
+A **production-style webhook delivery platform** demonstrating:
 
-```bash
-docker compose up --build
-```
+* Webhook subscription management
+* Reliable event fan-out
+* Distributed job processing
+* Global rate limiting
+* Fair scheduling across users
 
-Once running:
-
-- API is at `http://localhost:8000` (with Swagger UI at `/docs`)
-- Mock receiver is at `http://localhost:9000/webhook`
-
----
-
-### System architecture
-
-High level:
-
-- **API service (FastAPI)**: webhook CRUD, event ingestion, rate limit management.
-- **Worker service (Celery + Redis)**: fair, rate-limited scheduling and HTTP delivery.
-- **PostgreSQL**: persistent storage for webhooks.
-- **Redis**: Celery broker / result backend + fair queues + token-bucket state.
-- **Mock receiver**: simulates customer webhook endpoints and logs payloads.
-
-ASCII diagram:
-
-```text
-             +---------------------------+
-             |      Client / System      |
-             +-------------+-------------+
-                           |
-                           | HTTP (X-User-Id, /webhooks, /events)
-                           v
-             +---------------------------+
-             |         FastAPI API       |
-             |  - /webhooks CRUD         |
-             |  - /events ingestion      |
-             |  - /internal/rate-limit   |
-             +-------------+-------------+
-                           |
-       Webhook metadata    | event fan-out (jobs)
-      (PostgreSQL)         v
-   +----------------+   +------------------------+
-   |   PostgreSQL   |   |   Redis (fair queues)  |
-   |  webhooks tbl  |   |  - per-user queues     |
-   +----------------+   |  - active user list    |
-                        |  - token bucket state  |
-                        +-----------+------------+
-                                    |
-                         fair, rate-limited jobs
-                                    v
-                        +------------------------+
-                        |  Celery Worker + Beat  |
-                        |  - dispatch_deliveries |
-                        |  - deliver_webhook     |
-                        +-----------+------------+
-                                    |
-                                    | HTTP POST
-                                    v
-                        +------------------------+
-                        |   Mock Receiver        |
-                        |  /webhook (logs body)  |
-                        +------------------------+
-```
-
----
-
-### Components overview
-
-- **`api/`**
-  - `main.py`: FastAPI app bootstrap; creates DB tables on startup.
-  - `database.py`: SQLAlchemy engine/session setup.
-  - `models.py`: `Webhook` ORM model.
-  - `schemas.py`: Pydantic models for requests/responses.
-  - `dependencies.py`: DB session + `X-User-Id` extraction.
-  - `routes/webhooks.py`: webhook CRUD + toggle.
-  - `routes/events.py`: event ingestion + rate limit endpoints.
-
-- **`core/`**
-  - `config.py`: central configuration via Pydantic `BaseSettings`.
-  - `redis_client.py`: singleton Redis client.
-  - `queueing.py`: per-user queues, fair scheduling, token-bucket logic.
-
-- **`worker/`**
-  - `celery_app.py`: Celery configuration and beat schedule.
-  - `tasks.py`: `dispatch_deliveries` scheduler + `deliver_webhook` worker.
-
-- **`mock_receiver/`**
-  - `receiver.py`: FastAPI app exposing `/webhook`, logging payloads.
-
-- **`infra/`**
-  - `Dockerfile.api`: API container.
-  - `Dockerfile.worker`: worker container.
-  - `Dockerfile.receiver`: mock receiver container.
-  - `docker-compose.yml`: infra-local compose (root `docker-compose.yml` is what you normally use).
-
----
-
-### API endpoints
-
-All user-facing endpoints expect header:
-
-```text
-X-User-Id: <integer>
-```
-
-#### Webhook management
-
-- **Create webhook**
-  - **POST** `/webhooks`
-  - Body:
-    ```json
-    {
-      "url": "http://mock_receiver:9000/webhook",
-      "events": ["request.created", "request.updated"]
-    }
-    ```
-    - `events` may also contain `"*"` to subscribe to **all** events.
-
-- **List webhooks**
-  - **GET** `/webhooks`
-  - Optional filter:
-    - `/webhooks?status=active`
-    - `/webhooks?status=disabled`
-
-- **Update webhook**
-  - **PUT** `/webhooks/{id}`
-  - Body (any subset):
-    ```json
-    {
-      "url": "http://mock_receiver:9000/webhook",
-      "events": ["request.created", "request.deleted"]
-    }
-    ```
-
-- **Delete webhook**
-  - **DELETE** `/webhooks/{id}`
-
-- **Enable / disable webhook**
-  - **PATCH** `/webhooks/{id}/toggle`
-
-#### Event ingestion (internal)
-
-- **POST** `/events`
-  - Body:
-    ```json
-    {
-      "user_id": 123,
-      "event_type": "request.created",
-      "payload": {
-        "id": "abc-123",
-        "status": "pending"
-      }
-    }
-    ```
-  - Event types:
-    - `request.created`
-    - `request.updated`
-    - `request.deleted`
-  - Behavior:
-    - Finds all **active** webhooks for `user_id`.
-    - Matches those whose `subscribed_events` contain the specific event type or `"*"`.
-    - Enqueues one delivery job per matching webhook into the fair scheduling queues.
-
-#### Global rate limit management
-
-- **GET** `/internal/rate-limit`
-  - Returns:
-    ```json
-    { "limit_per_second": 10 }
-    ```
-
-- **PUT** `/internal/rate-limit`
-  - Body:
-    ```json
-    { "limit_per_second": 5 }
-    ```
-  - Takes effect **without restarting** any service.
-
----
-
-### Rate limiting strategy
-
-The system enforces a **global delivery rate limit** using a **token bucket** stored in Redis:
-
-- Configuration in Redis:
-  - Key `rate_limit:config`:
-    - `limit_per_second`: the configured rate.
-- State in Redis:
-  - Key `rate_limit:bucket`:
-    - `tokens`: current available tokens (float).
-    - `last_refill_ts`: last refill timestamp.
-
-Algorithm each scheduler tick (`dispatch_deliveries`):
-
-- Compute elapsed time since last refill.
-- Refill `tokens += elapsed * limit_per_second`, capped at `limit_per_second`.
-- Let `granted = min(tokens, requested_jobs)`; decrement `tokens -= granted`.
-- Only `granted` jobs are dispatched to `deliver_webhook`.
-
-The `/internal/rate-limit` endpoints read/write `limit_per_second` in Redis so you can adjust the limit at runtime with no restart.
-
----
-
-### Fair scheduling strategy (multi-user fairness)
-
-Goal: one user cannot starve others, even if they produce many more events.
-
-Implementation:
-
-- **Per-user queues**:
-  - For each user `u`, jobs are stored in `fair:user_queue:{u}` (Redis `LIST`).
-- **Active user rotation**:
-  - `fair:active_users` (Redis `LIST`) holds user IDs that currently have pending jobs.
-  - `fair:users_with_pending` (Redis `SET`) avoids adding the same user to `active_users` multiple times.
-- **Enqueueing** (API `/events`):
-  - When a job for user `u` is added:
-    - Push job JSON to `fair:user_queue:{u}`.
-    - If `u` was not already pending, append `u` to `fair:active_users`.
-- **Scheduling** (`dispatch_deliveries` task):
-  - Pulls at most `N` jobs per tick, where `N` is limited by the token bucket.
-  - In a loop:
-    - `LPOP` a `user_id` from `fair:active_users`.
-    - `LPOP` one job from that user’s queue.
-    - If the user still has jobs, `RPUSH` the user ID back to `fair:active_users`.
-    - If the queue is empty, remove the user from `fair:users_with_pending`.
-
-Effect:
-
-- If User A has 10,000 jobs and User B has 1 job:
-  - The scheduler will dispatch A1, B1, A2, A3, ... rather than A1..A10000 then B1.
-- Combined with the **global token bucket**, it guarantees:
-  - Total dispatch rate ≤ `limit_per_second`.
-  - Each active user gets a fair share of dispatch slots.
-
----
-
-### Setup and running
-
-#### Prerequisites
-
-- Docker
-- Docker Compose v2 (typically `docker compose` command)
-
-No other local setup is required. You **do not** need to install Python or dependencies on the host.
-
-#### Run the stack
-
-From the repository root:
+The entire system runs with one command:
 
 ```bash
 docker compose up --build
 ```
 
-This starts:
+After startup:
 
-- `postgres` (database)
-- `redis` (broker + rate limit / queue state)
-- `api` (FastAPI service on `8000`)
-- `worker` (Celery worker + beat)
-- `mock_receiver` (receiver on `9000`)
-
-The API will automatically create the database tables on startup.
+* API → http://localhost:8000
+* Swagger Docs → http://localhost:8000/docs
+* Mock Receiver → http://localhost:9000/webhook
 
 ---
 
-### Example usage
+# System Architecture
 
-Once containers are healthy:
+The system consists of five main components.
 
-1. **Register a webhook for a user**
+| Component     | Responsibility                                           |
+| ------------- | -------------------------------------------------------- |
+| FastAPI API   | Webhook CRUD, event ingestion, rate-limit management     |
+| PostgreSQL    | Persistent storage for webhook subscriptions             |
+| Redis         | Queue broker, fair scheduling queues, token-bucket state |
+| Celery Worker | Dispatch scheduling and webhook delivery                 |
+| Mock Receiver | Simulated customer endpoint for testing                  |
 
-   ```bash
-   curl -X POST http://localhost:8000/webhooks \
-     -H "Content-Type: application/json" \
-     -H "X-User-Id: 123" \
-     -d '{
-       "url": "http://mock_receiver:9000/webhook",
-       "events": ["request.created", "request.updated"]
-     }'
-   ```
+### Architecture Diagram
 
-2. **Ingest an event**
+```
+Client / Internal System
+        |
+        | HTTP
+        v
++----------------------+
+|      FastAPI API     |
+| /webhooks CRUD       |
+| /events ingestion    |
+| /internal/rate-limit |
++----------+-----------+
+           |
+           | fan-out jobs
+           v
++----------------------+
+|       PostgreSQL     |
+|   webhook storage    |
++----------------------+
 
-   ```bash
-   curl -X POST http://localhost:8000/events \
-     -H "Content-Type: application/json" \
-     -d '{
-       "user_id": 123,
-       "event_type": "request.created",
-       "payload": { "id": "req-1", "status": "created" }
-     }'
-   ```
+           |
+           v
 
-3. **Observe delivery**
-
-   - In the `worker` container logs, you should see structured logs about deliveries.
-   - In the `mock_receiver` container logs, you should see:
-     - A `Received webhook payload` log with the JSON body.
-
-4. **Inspect and change rate limit**
-
-   ```bash
-   curl http://localhost:8000/internal/rate-limit
-
-   curl -X PUT http://localhost:8000/internal/rate-limit \
-     -H "Content-Type: application/json" \
-     -d '{ "limit_per_second": 5 }'
-   ```
++----------------------+
+|        Redis         |
+|  - per-user queues   |
+|  - active users list |
+|  - token bucket      |
++----------+-----------+
+           |
+           v
++----------------------+
+| Celery Worker + Beat |
+| dispatch deliveries  |
+| deliver webhooks     |
++----------+-----------+
+           |
+           | HTTP POST
+           v
++----------------------+
+|     Mock Receiver    |
+|  /webhook endpoint   |
++----------------------+
+```
 
 ---
 
-### Notes for reviewers
+# Project Structure
 
-- The project is intentionally structured with clear boundaries:
-  - API / DB / schemas (`api/`)
-  - Shared config and queue/rate-limit logic (`core/`)
-  - Worker and scheduler (`worker/`)
-  - External-facing subscriber simulation (`mock_receiver/`)
-- Docker Compose brings up everything with one command.
-- The system demonstrates:
-  - Webhook fan-out per user and per subscription.
-  - Durable job queuing into Redis.
-  - Celery-based workers with structured logging.
-  - Global rate limiting via token bucket.
-  - Fair scheduling via per-user queues and round-robin dispatch.
+```
+webhook-system/
 
-#   W e b h o o k  
- #   W e b h o o k  
- 
+api/
+  main.py
+  database.py
+  models.py
+  schemas.py
+  dependencies.py
+  routes/
+    webhooks.py
+    events.py
+
+core/
+  config.py
+  redis_client.py
+  queueing.py
+
+worker/
+  celery_app.py
+  tasks.py
+
+mock_receiver/
+  receiver.py
+
+infra/
+  Dockerfile.api
+  Dockerfile.worker
+  Dockerfile.receiver
+  docker-compose.yml
+```
+
+---
+
+# API Endpoints
+
+All user-facing endpoints require header:
+
+```
+X-User-Id: <user_id>
+```
+
+---
+
+## Webhook Management
+
+### Create Webhook
+
+**POST /webhooks**
+
+```json
+{
+  "url": "http://mock_receiver:9000/webhook",
+  "events": ["request.created", "request.updated"]
+}
+```
+
+Notes:
+
+* `"*"` subscribes to **all events**
+* Stored fields:
+
+  * id
+  * user_id
+  * url
+  * subscribed_events
+  * active
+  * created_at
+  * updated_at
+
+---
+
+### List Webhooks
+
+**GET /webhooks**
+
+Optional filters:
+
+```
+/webhooks?status=active
+/webhooks?status=disabled
+```
+
+---
+
+### Update Webhook
+
+**PUT /webhooks/{id}**
+
+Example:
+
+```json
+{
+  "url": "http://mock_receiver:9000/webhook",
+  "events": ["request.created", "request.deleted"]
+}
+```
+
+---
+
+### Delete Webhook
+
+**DELETE /webhooks/{id}**
+
+---
+
+### Toggle Webhook
+
+**PATCH /webhooks/{id}/toggle**
+
+Disabled webhooks **do not receive events**.
+
+---
+
+# Event Ingestion
+
+### Publish Event
+
+**POST /events**
+
+```json
+{
+  "user_id": 123,
+  "event_type": "request.created",
+  "payload": {
+    "id": "abc-123",
+    "status": "pending"
+  }
+}
+```
+
+Supported events:
+
+* `request.created`
+* `request.updated`
+* `request.deleted`
+
+Processing flow:
+
+1. Find active webhooks for the user
+2. Filter by subscribed event type
+3. Create delivery jobs
+4. Push jobs into Redis fair queues
+
+---
+
+# Global Rate Limiting
+
+The system enforces a **global delivery rate limit** using a **Redis token bucket**.
+
+Redis Keys:
+
+```
+rate_limit:config
+rate_limit:bucket
+```
+
+State stored:
+
+```
+limit_per_second
+tokens
+last_refill_ts
+```
+
+Algorithm:
+
+1. Refill tokens based on elapsed time
+2. Grant tokens for deliveries
+3. Excess jobs remain queued
+
+### Rate Limit API
+
+**Get Rate Limit**
+
+```
+GET /internal/rate-limit
+```
+
+Response:
+
+```json
+{
+  "limit_per_second": 10
+}
+```
+
+**Update Rate Limit**
+
+```
+PUT /internal/rate-limit
+```
+
+```json
+{
+  "limit_per_second": 5
+}
+```
+
+Changes take effect **immediately without restart**.
+
+---
+
+# Multi-User Fair Scheduling
+
+Goal:
+
+Prevent one user from blocking deliveries for others.
+
+Strategy:
+
+### Per-User Queues
+
+```
+fair:user_queue:{user_id}
+```
+
+### Active User Rotation
+
+```
+fair:active_users
+fair:users_with_pending
+```
+
+### Round-Robin Scheduling
+
+Worker behavior:
+
+1. Pop next user from active list
+2. Dispatch one job from that user
+3. If user still has jobs → requeue user
+4. Otherwise remove user from active set
+
+Example:
+
+```
+User A → 10,000 events
+User B → 1 event
+```
+
+Dispatch order:
+
+```
+A1
+B1
+A2
+A3
+A4
+...
+```
+
+This guarantees **fair access to delivery slots**.
+
+---
+
+# Running the System
+
+### Prerequisites
+
+* Docker
+* Docker Compose
+
+No local Python installation required.
+
+---
+
+### Start the System
+
+```bash
+docker compose up --build
+```
+
+Services started:
+
+| Service       | Port       |
+| ------------- | ---------- |
+| API           | 8000       |
+| Mock Receiver | 9000       |
+| PostgreSQL    | internal   |
+| Redis         | internal   |
+| Worker        | background |
+
+Database tables are created automatically.
+
+---
+
+# Example Usage
+
+### 1. Register Webhook
+
+```bash
+curl -X POST http://localhost:8000/webhooks \
+-H "Content-Type: application/json" \
+-H "X-User-Id: 123" \
+-d '{
+"url": "http://mock_receiver:9000/webhook",
+"events": ["request.created"]
+}'
+```
+
+---
+
+### 2. Publish Event
+
+```bash
+curl -X POST http://localhost:8000/events \
+-H "Content-Type: application/json" \
+-d '{
+"user_id": 123,
+"event_type": "request.created",
+"payload": { "id": "req-1" }
+}'
+```
+
+---
+
+### 3. Observe Delivery
+
+Check logs:
+
+```
+docker compose logs worker
+docker compose logs mock_receiver
+```
+
+You should see the webhook payload being delivered.
+
+---
+
+# Design Highlights
+
+The system demonstrates:
+
+* Event fan-out for webhook subscriptions
+* Durable job queuing
+* Distributed worker processing
+* Runtime configurable rate limiting
+* Fair scheduling across users
+* Containerized deployment
+
+The architecture is designed to scale horizontally by:
+
+* adding more workers
+* sharding Redis queues
+* scaling PostgreSQL read replicas
+
+---
+
+# Reviewer Notes
+
+This project intentionally focuses on **clean architecture and reliability patterns** used in webhook platforms such as:
+
+* Stripe
+* GitHub
+* Shopify
+
+Key engineering considerations demonstrated:
+
+* webhook fan-out
+* rate-limited dispatch
+* multi-tenant fairness
+* containerized reproducibility
