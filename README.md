@@ -177,4 +177,4 @@ Check **worker** and **mock_receiver** logs for delivery and received payload.
 
 ## License
 
-MIT (or add your preferred license here.)
+MIT 
