@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from api.database import Base, engine
 from api.routes import events as events_router
@@ -22,6 +23,14 @@ def create_app() -> FastAPI:
         title="Webhook Delivery System",
         version="1.0.0",
         description="Multi-user webhook delivery platform with rate limiting and fair scheduling.",
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
 
     app.include_router(webhooks_router.router)
