@@ -170,9 +170,9 @@ Check **worker** and **mock_receiver** logs for delivery and received payload.
 
 ## Rate limiting & fair scheduling
 
-- **Global rate limit**: Token bucket in Redis; max deliveries per second configurable via `/internal/rate-limit`.
+- **Global rate limit**: Token bucket in Redis; max deliveries per second configurable via `/internal/rate-limit`  (default 10).
 - **Fair scheduling**: Per-user queues in Redis; round-robin over users with pending jobs so one user cannot starve others.
-**Fairness strategy**: We use **per-user FIFO queues** plus a **round-robin active-user list**: the dispatcher pops the next user from the list, delivers one job from that user’s queue, then re-appends the user if they still have pending jobs. So if User A has 1,000 deliveries draining and User B publishes 1 event, User B’s delivery is interleaved (within a few seconds) rather than waiting for A’s backlog. **Alternatives considered**: (1) single global FIFO — simple but one heavy user starves others; (2) strict per-user rate caps — fair but more complex and less efficient under bursty load. **Trade-off**: round-robin gives bounded delay for small users while keeping a single global rate limit and simple implementation.
+- **Fairness strategy**: We use **per-user FIFO queues** plus a **round-robin active-user list**: the dispatcher pops the next user from the list, delivers one job from that user’s queue, then re-appends the user if they still have pending jobs. So if User A has 1,000 deliveries draining and User B publishes 1 event, User B’s delivery is interleaved (within a few seconds) rather than waiting for A’s backlog. **Alternatives considered**: (1) single global FIFO — simple but one heavy user starves others; (2) strict per-user rate caps — fair but more complex and less efficient under bursty load. **Trade-off**: round-robin gives bounded delay for small users while keeping a single global rate limit and simple implementation.
 ---
 
 ## License
